@@ -33,6 +33,7 @@ import re
 import time
 
 import psycopg2.errors
+import psycopg2.extensions
 from datetime import timedelta
 
 from odoo import _, SUPERUSER_ID, api, fields, models
@@ -160,6 +161,11 @@ class CronTask(models.Model):
         default=True, tracking=True,
         help='Deactivated automatically after `max_failures` consecutive '
              'failures. Re-activate to resume scheduling.')
+    disabled_reason = fields.Text(
+        string='Disabled because', tracking=True,
+        help='Why the task is switched off. Required when `active` is '
+             'False — a task that sits in the list without a reason is '
+             'indistinguishable from one that was forgotten.')
 
     # ── Execution ──────────────────────────────────────────────────────
     timeout_seconds = fields.Integer(
@@ -250,6 +256,26 @@ class CronTask(models.Model):
                 'The task "%s" has an interval type but no interval '
                 'number.') % self.technical_name)
 
+    @api.constrains('active', 'disabled_reason')
+    def _check_disabled_reason(self):
+        """A switched-off task must say why it is switched off.
+
+        NOTE: as with `_check_schedule`, `@api.constrains` only fires when
+        one of the named fields is present in `vals`, so `create()` calls
+        this explicitly.
+        """
+        for task in self:
+            task._validate_disabled_reason()
+
+    def _validate_disabled_reason(self):
+        """Validate the disabled reason on a single record."""
+        self.ensure_one()
+        if not self.active and not (self.disabled_reason or '').strip():
+            raise ValidationError(_(
+                'The task "%s" is switched off but has no reason given. '
+                'Fill in "Disabled because" so the next reader knows why.')
+                % self.technical_name)
+
     @api.model_create_multi
     def create(self, vals_list):
         """Validate the schedule on create.
@@ -261,6 +287,7 @@ class CronTask(models.Model):
         tasks = super().create(vals_list)
         for task in tasks:
             task._validate_schedule()
+            task._validate_disabled_reason()
         return tasks
 
     @api.depends('locked_by')
@@ -639,6 +666,38 @@ class CronTask(models.Model):
             sp.closed = True
             return True
         except psycopg2.errors.InvalidSavepointSpecification:
+            # The savepoint is GONE. PostgreSQL says "does not exist".
+            #
+            # WHAT THAT MEANS (measured 2026-12-15, ledningssystem): the
+            # task's body ran something that COMMITTED or ROLLED BACK the
+            # transaction — a nested coworker.run() commits through its
+            # checkpoint callback, and a `with cr.savepoint()` that rolls
+            # back removes everything above its own savepoint. A COMMIT
+            # destroys every savepoint in the transaction.
+            #
+            # WHEN THE WORK WAS COMMITTED IT IS ALREADY DURABLE. Returning
+            # False here made `_run_locked_task` call `_abandon_transaction()`
+            # → cr.rollback() — which discarded everything written since that
+            # commit. The run reported `ok` and the writes were gone: 38
+            # identical `OKF: indexed dms.directory,134` in a row, the logged
+            # concept ids absent from the database.
+            #
+            # The transaction is still alive (PostgreSQL answered a normal
+            # error, not InFailedSqlTransaction). That is the difference we
+            # act on: a dead transaction goes to `except Exception` below and
+            # the caller abandons it; a live one has nothing to recover —
+            # there is simply no savepoint left to release.
+            if self._transaction_is_alive():
+                _logger.info(
+                    'cron.task: savepoint %s no longer exists — a COMMIT or a '
+                    'nested savepoint rollback inside the task removed it; the '
+                    'writes made before that commit are already durable',
+                    name)
+                sp.closed = True
+                return True
+            _logger.warning(
+                'cron.task: savepoint %s is gone AND the transaction is '
+                'dead — the caller abandons it', name)
             sp.closed = True
             return False
         except Exception:  # noqa: BLE001 — cleanup must never mask the run
@@ -646,6 +705,29 @@ class CronTask(models.Model):
                 'cron.task: savepoint release failed', exc_info=True)
             sp.closed = True
             return False
+
+    def _transaction_is_alive(self):
+        """True when the connection is in a usable transaction.
+
+        `get_transaction_status()` is psycopg2's own answer to "did the last
+        statement leave the transaction in a state where a COMMIT would
+        succeed?". It is the only honest way to tell "the savepoint is gone
+        because the task committed" (work is durable, nothing to recover)
+        from "the savepoint is gone because the transaction is dead" (the
+        caller must abandon it).
+
+        Defaults to True when the status cannot be read — a cursor without a
+        connection is not something this method can judge, and claiming the
+        transaction is dead would abandon a healthy one.
+        """
+        try:
+            status = self.env.cr._cnx.get_transaction_status()
+        except Exception:  # noqa: BLE001 — cannot judge: do not abandon
+            return True
+        return status in (
+            psycopg2.extensions.TRANSACTION_STATUS_INTRANS,
+            psycopg2.extensions.TRANSACTION_STATUS_ACTIVE,
+        )
 
     def _abandon_transaction(self):
         """Discard the transaction after a failed cleanup. Never raises.
@@ -1183,7 +1265,16 @@ class CronTask(models.Model):
             'locked_at': False,
         }
         if deactivated:
+            # The constraint `_check_disabled_reason` requires a reason on
+            # every inactive task. Without this write the deactivation would
+            # raise in `write()` below and the failure record would be lost
+            # (see the dead-connection guard above — the same outcome by a
+            # different route).
             vals['active'] = False
+            vals['disabled_reason'] = _(
+                'Deactivated automatically after %(count)s consecutive '
+                'failures. Last error: %(error)s',
+                count=count, error=str(exc)[:500])
             _logger.error(
                 'cron.task %s deactivated after %s consecutive failures',
                 self.technical_name, count)
