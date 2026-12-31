@@ -1,0 +1,251 @@
+name: pfiles repair
+
+# Repair and notification -- a SEPARATE workflow, apart from the gate.
+#
+# The gate (`pfiles`) is check-only and read-only. It answers one question:
+# does every p-file expand to exactly its file? When the answer is no it
+# fails, and that is all it does. It does not touch the repo.
+#
+# This workflow is started by the gate failing (workflow_run -> completed) and
+# does the only mechanical half of the fix: expands the p-files and writes
+# OVER the committed output. The source -- the p-file -- is never written.
+#
+# WHY they are separate, and not one run with a `needs:` job:
+#
+#   * The red run stays on the commit that actually had a p-file out of step
+#     with its file. That run IS the evidence and it names the commit. With a
+#     `needs:` job inside the same run, the whole run became one story where
+#     the repair hid the failure.
+#   * `workflow_run` is a run of its own, with its own log and its own verdict.
+#     You can see which commit was repaired without reading inside another
+#     run.
+#   * The red run is also what woke this one -- a gate that quietly fixes
+#     itself is not a gate.
+#
+# The same job also sends the mail. GitHub's own "workflow failed" mail says
+# that something is red, not WHICH file, branch, module or who pushed -- and it
+# is GitHub's, so its content cannot be changed. See pfiles-notify.py.
+#
+# IMPORTANT for calling repos (which is why this file has to live there, and on
+# the DEFAULT branch -- `workflow_run` is only read from the default branch):
+#
+#   cp .github/workflows/pfiles-repair.yml  ->  into the repo, default branch
+#
+# See README: "Install in a new repo".
+
+on:
+  workflow_run:
+    # The NAME of the CALLING workflow, not the reused file. Every repo has
+    # `name: pfiles` in its thin caller.
+    workflows: ["pfiles"]
+    types: [completed]
+
+permissions:
+  # The repair pushes; it is the only writing operation in pfiles.
+  contents: write
+  # To read the triggering run's jobs and decide WHICH job failed -- only an
+  # expansion deviation is repaired, never a branch drift.
+  actions: read
+
+jobs:
+  repair-expansion:
+    runs-on: ubuntu-24.04
+
+    # Only when the gate actually failed. `workflow_run` fires regardless of
+    # the conclusion (GitHub: "A workflow run is triggered regardless of the
+    # conclusion of the previous workflow").
+    #
+    # This job does BOTH: it repairs the output (if the expansion failed) AND
+    # sends the mail (if ANYTHING failed). Hence 'failure' here -- a green run
+    # has nothing to repair and nothing to report.
+    #
+    # Both live here on purpose: `workflow_run` is the only run that KNOWS
+    # which job failed and which commit it was, and the only one that can push.
+    # The caller's own workflow cannot know either of those.
+    if: >-
+      ${{ github.event.workflow_run.conclusion == 'failure'
+          && github.event.workflow_run.event != 'pull_request' }}
+
+    steps:
+      # Check out the TRIGGERING commit, not the default branch. `workflow_run`
+      # sets GITHUB_SHA to the default branch's latest commit, so without
+      # head_sha we would repair the wrong tree.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Which job failed?
+        id: what
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/$RUN_ID/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure") | .name' \
+            > /tmp/failed.txt
+          echo "failed jobs:"; cat /tmp/failed.txt
+
+          # Jobs inside a REUSED workflow are named "<caller job> / <inner job>".
+          # The caller names its job "pfiles", so every inner job is prefixed
+          # "pfiles /" -- a grep on 'pfiles' therefore matches sync and editions
+          # too. Match the INNER name instead.
+          #
+          # Three outcomes, and they differ in what may be done:
+          #   pfiles  the expansion deviated -- the output can be repaired
+          #   sync    the p-files differ between branches -- NO repair; choosing
+          #           a source branch (--from) is a human decision, and in
+          #           odoo-knowledge knowledge_ai is removed from 18.0 on
+          #           purpose (the other direction reinstates a crash)
+          #   other   editions etc. -- nothing to repair, but worth knowing
+          if grep -qE '(^|/ )pfiles$' /tmp/failed.txt; then
+            echo "repairable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "repairable=false" >> "$GITHUB_OUTPUT"
+          fi
+          if grep -qE '(^|/ )sync$' /tmp/failed.txt; then
+            echo "sync_failed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "sync_failed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Which gate version did the caller pin?
+        id: gate
+        run: |
+          # The scripts must come from the same ref the triggering run used --
+          # otherwise we repair with a gate that is not the one that failed.
+          # head_sha is the caller's commit, not pfiles-ci's, so the ref is read
+          # from the caller's own workflow file (which is checked out here).
+          ref=$(grep -oE 'vertelab/pfiles-ci/\.github/workflows/pfiles\.yml@[^[:space:]]+' \
+                  .github/workflows/pfiles.yml | head -1 | sed 's/.*@//')
+          echo "caller pinned: ${ref:-<none>}"
+          echo "ref=${ref:-main}" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch the gate scripts
+        uses: actions/checkout@v5
+        with:
+          repository: vertelab/pfiles-ci
+          ref: ${{ steps.gate.outputs.ref }}
+          path: .pfiles-ci-src
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Put the scripts in place
+        run: |
+          mkdir -p .github
+          cp .pfiles-ci-src/scripts/pfiles-* .github/
+          chmod +x .github/pfiles-*.py
+
+      - name: Install preprocess
+        if: steps.what.outputs.repairable == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "preprocess==2.0.0"
+          preprocess --version
+
+      - name: Derive VERSION from the branch
+        if: steps.what.outputs.repairable == 'true' || steps.what.outputs.sync_failed == 'true'
+        run: |
+          # Same derivation as the gate: the branch name is the edition, and a
+          # branch that is not an edition gets the lowest one .pfiles-ci names.
+          VERSION="${{ github.event.workflow_run.head_branch }}"
+          case "$VERSION" in
+            [0-9][0-9].0) ;;
+            *)
+              derived=$(printf '%s' "$VERSION" | grep -oE '[0-9][0-9]\.0' | head -1)
+              VERSION="${derived:-$(sed -n 's/^editions:[[:space:]]*//p' .pfiles-ci | awk '{print $1}')}"
+              ;;
+          esac
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "running for $VERSION at ${{ github.event.workflow_run.head_sha }}"
+
+      - name: Regenerate the committed output from its p-files
+        if: steps.what.outputs.repairable == 'true'
+        run: |
+          # --write: expand the p-files and write OVER the committed output.
+          # Only files that HAVE a p-file, and only the output. The source is
+          # never written.
+          #
+          # pfiles-sync.py --apply is NOT used here: it compares BRANCHES, so on
+          # a single branch it answers "Nothing to do" and leaves the drift.
+          python .github/pfiles-expand.py --repo . --version "$VERSION" --write
+
+      - name: Commit and push the repaired output
+        if: steps.what.outputs.repairable == 'true'
+        run: |
+          git config user.name  "pfiles-repair"
+          git config user.email "pfiles-repair@vertel.se"
+          # -u: only already-tracked files. A p-file with no committed output is
+          # a coverage gap for the gate to report, not something to fill in.
+          git add -u
+          if git diff --cached --quiet; then
+            echo "::warning::no output changed -- the deviation is not in the expansion"
+            exit 0
+          fi
+          git commit -q -m "pfiles: regenerate output from its p-file ($VERSION)
+
+          Committed output differed from the expansion of its own p-file. The
+          p-file is the source, so the output is regenerated from it -- no
+          source file is touched.
+
+          Repair for the failing pfiles gate run:
+          ${{ github.event.workflow_run.html_url }}"
+          git push origin "HEAD:refs/heads/${{ github.event.workflow_run.head_branch }}"
+
+      - name: Verify the repair
+        if: steps.what.outputs.repairable == 'true'
+        run: |
+          # The failing run is the evidence; it cannot turn green in hindsight.
+          # This verification shows that the repair made the output identical
+          # to its p-file -- same script, same edition.
+          python .github/pfiles-check.py --version "$VERSION" .
+          python .github/pfiles-expand.py --repo . --version "$VERSION" \
+            --out /tmp/expand-verify
+
+      # ------------------------------------------------------------------
+      # The mail. Runs last, and even if the repair could not do anything:
+      # GitHub's own mail says that a run is red, not WHICH file, branch,
+      # module or who pushed.
+      #
+      # Two cases, different urgency:
+      #   sync       the p-files differ between branches -- there is NO repair,
+      #              you have to choose the source branch
+      #   expansion  the output deviated -- the repair has already run, so the
+      #              mail is for information
+      #
+      # Without SMTP_HOST it is a silent no-op: a broken mail path must never
+      # fail the gate.
+      # ------------------------------------------------------------------
+      - name: Tell the pusher
+        if: always() && (steps.what.outputs.sync_failed == 'true' || steps.what.outputs.repairable == 'true')
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          editions=$(sed -n 's/^editions:[[:space:]]*//p' .pfiles-ci | tr ' ' ',')
+          if [ "${{ steps.what.outputs.sync_failed }}" = "true" ]; then
+            python .github/pfiles-sync.py --repo . --check \
+              --editions "$editions" --json > /tmp/findings.json 2>/dev/null || true
+            python .github/pfiles-notify.py --repo . --branch "$BRANCH" \
+              --sha "$SHA" --kind sync --findings /tmp/findings.json
+          else
+            python .github/pfiles-expand.py --repo . --version "$VERSION" \
+              --out /tmp/stale-check --quiet 2>/dev/null \
+              | sed -n 's/^STALE //p' > /tmp/stale.txt || true
+            fixed=""
+            if [ "${{ steps.what.outputs.repairable }}" = "true" ]; then
+              fixed="--fixed"
+            fi
+            python .github/pfiles-notify.py --repo . --branch "$BRANCH" \
+              --sha "$SHA" --kind expansion --stale /tmp/stale.txt $fixed
+          fi
